@@ -572,7 +572,7 @@
      
               memcpy(&last_report, &report, sizeof(last_report));
             }
-          } else if (endpoint_data->bInterfaceProtocol == HID_ITF_PROTOCOL_MOUSE) {
+          } else if (endpoint_data->bInterfaceProtocol == HID_ITF_PROTOCOL_MOUSE && transfer->actual_num_bytes >= 7) {
             static uint8_t last_buttons = 0;
             hid_mouse_report_t report = {};
             uint8_t b0 = transfer->data_buffer[0];
@@ -1297,6 +1297,15 @@
      
       printf("-----------------------------------------------------\n");
     #endif
-     
+
+      // Hand the raw HID report descriptor to the sketch (wIndex = interface number).
+      // len = 0 when the request failed, so the sketch still learns it is done.
+      const uint8_t *setup = transfer->data_buffer;
+      if (setup[1] == 0x06 && setup[3] == USB_HID_REPORT_DESC) {
+        EspUsbHost *usbHost = (EspUsbHost *)transfer->context;
+        const bool ok = transfer->status == USB_TRANSFER_STATUS_COMPLETED && transfer->actual_num_bytes > 8;
+        usbHost->onReportDescriptor(setup[4], ok ? &setup[8] : nullptr, ok ? transfer->actual_num_bytes - 8 : 0);
+      }
+
       usb_host_transfer_free(transfer);
     }

@@ -71,6 +71,8 @@
      
       virtual void onReceive(const usb_transfer_t *transfer){};
       virtual void onGone(const usb_host_client_event_msg_t *eventMsg){};
+      // Raw HID report descriptor of one interface (desc = nullptr, len = 0 if the request failed).
+      virtual void onReportDescriptor(uint8_t bInterfaceNumber, const uint8_t *desc, int len){};
      
       virtual uint8_t getKeycodeToAscii(uint8_t keycode, uint8_t shift);
       virtual void onKeyboard(hid_keyboard_report_t report, hid_keyboard_report_t last_report);
