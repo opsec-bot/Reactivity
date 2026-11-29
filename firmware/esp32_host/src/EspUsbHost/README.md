@@ -5,4 +5,5 @@ Based on [EspUsbHost](https://github.com/tanakamasayuki/EspUsbHost) 1.0.1 by TAN
 `isReady`, `usbTransferSize` and the `usbTransfer[]` pointer array that
 `esp32_host.ino` uses to queue extra mouse URBs. The stock 1.0.1 from the Arduino library
 manager does **not** compile with the sketch, so it lives here and the sketch includes it
-by path.
+by path. It also adds an `onReportDescriptor()` hook that hands each HID interface's report
+descriptor to the sketch, which parses it to support mice other than the Lightspeed dongle.

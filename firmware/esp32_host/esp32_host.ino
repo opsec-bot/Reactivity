@@ -1,9 +1,9 @@
-// esp32_host.ino — Phase 2: parse the Lightspeed mouse, forward over UART to Pico.
+// esp32_host.ino — Phase 2: parse the mouse, forward over UART to Pico.
 //
-// Hardware: ESP32-S3-DevKitC-1 (N32R16V, WROOM-2) as USB HOST. Enumerates the
-// Logitech Lightspeed dongle (046D:C547) on the *native* USB OTG controller,
-// parses its 13-byte mouse report (endpoint 0x81), and sends a compact framed
-// event over UART1 to the Pico, which replays it to the PC as a USB HID mouse.
+// Hardware: ESP32-S3-DevKitC-1 (N32R16V, WROOM-2) as USB HOST. Enumerates a USB
+// mouse or wireless receiver on the *native* USB OTG controller, parses its
+// mouse reports, and sends a compact framed event over UART1 to the Pico, which
+// replays it to the PC as a USB HID mouse.
 //
 // (The Phase 1 raw-descriptor dumper version of this file is preserved in git
 //  tag `phase-1`. The earlier ESP32-S3-USB-OTG variant is in git history — we
@@ -32,9 +32,18 @@
 //   ESP32 GPIO48 (RX) <- Pico GP0 (UART0 TX)   [reverse channel, Phase 3]
 //   GND <-> GND
 //
-// Mouse report layout (IF0, EP 0x81, 13 bytes, no report ID):
-//   [0]=buttons(bit0=L,1=R,2=M,3=back,4=fwd) [1]=btns9-16 [2..3]=dX i16 LE
-//   [4..5]=dY i16 LE [6]=wheel i8 [7]=hwheel i8 [8..12]=vendor
+// Any mouse (universal parser). The layout is not hardcoded: the library fetches
+// every HID interface's report descriptor, and src/hid_mouse_parser.h finds the
+// Generic Desktop / Mouse collection in it and records where the buttons, X/Y,
+// wheel and AC Pan sit (report ID or not, 8/12/16-bit axes). The mouse endpoint
+// is the IN endpoint of that interface. If no descriptor yields a mouse within
+// BOOT_FALLBACK_MS, a boot-protocol mouse interface is switched to boot protocol
+// with SET_PROTOCOL and read as [buttons][x][y]([wheel]).
+// For the Logitech Lightspeed receiver (046D:C547) this finds IF0 / EP 0x81, 13
+// bytes, no report ID: [0..1]=16 buttons [2..3]=dX i16 [4..5]=dY i16 [6]=wheel
+// [7]=AC Pan [8..12]=vendor, exactly the layout that used to be hardcoded here.
+// Limits: full-speed host (1 kHz max); no hub support; one mouse at a time.
+// Parser tests: test/test_hid_mouse_parser.cpp (runs on a PC, no hardware).
 //
 // Latency design (Phase 5). EspUsbHost::task() must NOT be called from loop():
 // it blocks 1 tick in usb_host_lib_handle_events() and 1 tick in
@@ -49,12 +58,13 @@
 //     the very next 1 ms frame;
 //   - MOUSE_URB_DEPTH (3) URBs are kept queued on the endpoint, not one — a
 //     single URB capped the feed at ~500/s (see the comment on that constant);
-//   - only the mouse endpoint (0x81) is armed — the keyboard/HID++ endpoints
+//   - only the mouse endpoint is armed — other endpoints (keyboard, vendor)
 //     carry nothing this bridge uses;
 //   - loop() does the slow work (LED, logging, reverse-UART commands) at low
 //     priority and can never delay a report.
 
 #include "src/EspUsbHost/EspUsbHost.h"   // vendored, modified copy (see its README)
+#include "src/hid_mouse_parser.h"
 #include <Adafruit_NeoPixel.h>
 #include <string.h>
 #include <stdlib.h>
@@ -74,11 +84,26 @@ static const uint32_t UART_BAUD = 1000000;  // 1 Mbaud
 static const uint8_t SOF0 = 0xAA, SOF1 = 0x55;
 static const uint8_t TYPE_HID_MOUSE = 0x01;
 static const uint8_t TYPE_PC_CMD    = 0x02;  // PC->ESP (remap), via Pico reverse UART
-static const uint8_t MOUSE_EP = 0x81;
+
+// The mouse: its IN endpoint (0 = not found yet) and report layout, worked out
+// from the report descriptors when the device is plugged in. Written and read
+// only in the USB client task (descriptor/transfer callbacks and armIfNeeded()
+// all run inside usb_host_client_handle_events()), so no locking.
+static uint8_t g_mouse_ep = 0;
+static HidMouseLayout g_layout;
+static unsigned long g_ready_since = 0;       // device enumerated, still looking for the mouse
+static bool g_boot_fallback_tried = false;
+static uint8_t g_boot_pending_ep = 0;         // SET_PROTOCOL(boot) in flight for this endpoint
+static const unsigned long BOOT_FALLBACK_MS = 1000;
+
+// What the client task found, for the log line in loop().
+enum : uint8_t { MOUSE_NONE, MOUSE_PARSED, MOUSE_BOOT, MOUSE_NOT_FOUND };
+static volatile uint8_t g_mouse_found = MOUSE_NONE;
+static volatile bool g_mouse_announce = false;
 
 static volatile unsigned long g_frames = 0;
 
-// Mouse IN URBs kept queued on EP 0x81. MEASURED on this hardware (Superlight
+// Mouse IN URBs kept queued on the mouse endpoint. MEASURED on this hardware (Superlight
 // dongle, 1 kHz): one URB at a time = ~500 reports/s even with an immediate
 // re-arm in the callback; three queued = ~960-990/s. (Presumably a poll slot goes
 // empty while a finished URB is resubmitted; several queued URBs keep one ready
@@ -238,11 +263,23 @@ public:
   void armIfNeeded() {
     if (!isReady || usbTransferSize == 0) return;
 
+    // Nothing is armed until we know which endpoint is the mouse.
+    if (!g_mouse_ep) {
+      const unsigned long now = millis();
+      if (!g_ready_since) {
+        g_ready_since = now | 1;
+      } else if (!g_boot_fallback_tried && now - g_ready_since > BOOT_FALLBACK_MS) {
+        g_boot_fallback_tried = true;
+        if (!startBootFallback()) { g_mouse_found = MOUSE_NOT_FOUND; g_mouse_announce = true; }
+      }
+      return;
+    }
+
     // Slot 0 = the library's own mouse transfer (a fresh pointer after every reconnect).
     if (!g_inflight[0]) {
       g_urb[0] = nullptr;
       for (int i = 0; i < usbTransferSize; i++)
-        if (usbTransfer[i] && usbTransfer[i]->bEndpointAddress == MOUSE_EP) { g_urb[0] = usbTransfer[i]; break; }
+        if (usbTransfer[i] && usbTransfer[i]->bEndpointAddress == g_mouse_ep) { g_urb[0] = usbTransfer[i]; break; }
     }
     usb_transfer_t *base = g_urb[0];
     if (!base) return;
@@ -250,9 +287,9 @@ public:
     if (g_ep_halted) {
       // halt (no-op if the error already halted it) -> flush (queued URBs come
       // back as CANCELED, clearing their g_inflight) -> clear (pipe usable again).
-      usb_host_endpoint_halt(base->device_handle, MOUSE_EP);
-      usb_host_endpoint_flush(base->device_handle, MOUSE_EP);
-      usb_host_endpoint_clear(base->device_handle, MOUSE_EP);
+      usb_host_endpoint_halt(base->device_handle, g_mouse_ep);
+      usb_host_endpoint_flush(base->device_handle, g_mouse_ep);
+      usb_host_endpoint_clear(base->device_handle, g_mouse_ep);
       g_ep_halted = false;
       g_recoveries = g_recoveries + 1;
     }
@@ -302,11 +339,87 @@ public:
     return -1;
   }
 
+  // The claimed IN endpoint belonging to interface `iface` (0 = none).
+  uint8_t inEndpointFor(uint8_t iface) {
+    for (int i = 0; i < usbTransferSize; i++) {
+      if (!usbTransfer[i]) continue;
+      const uint8_t ep = usbTransfer[i]->bEndpointAddress;
+      if (endpoint_data_list[ep & 0x0F].bInterfaceNumber == iface) return ep;
+    }
+    return 0;
+  }
+
+  // One HID interface's report descriptor arrived (library hook). The first
+  // interface that describes a relative mouse becomes the mouse.
+  void onReportDescriptor(uint8_t iface, const uint8_t *desc, int len) override {
+    if (g_mouse_ep || g_boot_pending_ep) return;
+    HidMouseLayout L;
+    if (!parseHidMouse(desc, len, &L)) return;
+    const uint8_t ep = inEndpointFor(iface);
+    if (!ep) return;
+    g_layout = L;
+    g_mouse_ep = ep;
+    g_mouse_found = MOUSE_PARSED;
+    g_mouse_announce = true;
+  }
+
+  // No descriptor gave us a mouse: look for a boot-protocol mouse interface and
+  // switch it to boot protocol (SET_PROTOCOL, HID 1.11 §7.2.6). Its endpoint is
+  // only armed once the request has completed, so no report-protocol report is
+  // ever read with the boot layout. Returns false if there is no such interface.
+  bool startBootFallback() {
+    uint8_t ep = 0;
+    for (int i = 0; i < usbTransferSize && !ep; i++) {
+      if (!usbTransfer[i]) continue;
+      const uint8_t a = usbTransfer[i]->bEndpointAddress;
+      const endpoint_data_t &e = endpoint_data_list[a & 0x0F];
+      if (e.bInterfaceClass == USB_CLASS_HID && e.bInterfaceSubClass == HID_SUBCLASS_BOOT &&
+          e.bInterfaceProtocol == HID_ITF_PROTOCOL_MOUSE) ep = a;
+    }
+    if (!ep) return false;
+
+    usb_transfer_t *t;
+    if (usb_host_transfer_alloc(sizeof(usb_setup_packet_t), 0, &t) != ESP_OK) return false;
+    usb_setup_packet_t *setup = (usb_setup_packet_t *)t->data_buffer;
+    setup->bmRequestType = 0x21;   // host-to-device, class, interface
+    setup->bRequest = 0x0B;        // SET_PROTOCOL
+    setup->wValue = 0;             // 0 = boot protocol
+    setup->wIndex = endpoint_data_list[ep & 0x0F].bInterfaceNumber;
+    setup->wLength = 0;
+    t->num_bytes = sizeof(usb_setup_packet_t);
+    t->device_handle = deviceHandle;
+    t->bEndpointAddress = 0;
+    t->callback = onSetProtocolDone;
+    t->context = this;
+    g_boot_pending_ep = ep;
+    if (usb_host_transfer_submit_control(clientHandle, t) != ESP_OK) {
+      g_boot_pending_ep = 0;
+      usb_host_transfer_free(t);
+      return false;
+    }
+    return true;
+  }
+
+  static void onSetProtocolDone(usb_transfer_t *t) {
+    MouseForwarder *self = (MouseForwarder *)t->context;
+    const bool ok = t->status == USB_TRANSFER_STATUS_COMPLETED && t->device_handle == self->deviceHandle;
+    if (ok && g_boot_pending_ep) {
+      g_layout = bootMouseLayout();
+      g_mouse_ep = g_boot_pending_ep;
+      g_mouse_found = MOUSE_BOOT;
+    } else {
+      g_mouse_found = MOUSE_NOT_FOUND;
+    }
+    g_mouse_announce = true;
+    g_boot_pending_ep = 0;
+    usb_host_transfer_free(t);
+  }
+
   // Called by the library from usb_host_client_handle_events(), i.e. inside the
-  // USB client task, the moment the dongle's IN transfer completes.
+  // USB client task, the moment an IN transfer completes.
   void onReceive(const usb_transfer_t *transfer) override {
-    // Only the mouse interface (EP 0x81). Ignore keyboard (0x82) / HID++ (0x83).
-    if (transfer->bEndpointAddress != MOUSE_EP) return;
+    // Only the mouse endpoint. Ignore keyboard / vendor endpoints.
+    if (!g_mouse_ep || transfer->bEndpointAddress != g_mouse_ep) return;
 
     const int slot = urbSlot(transfer);
     if (slot >= 0) g_inflight[slot] = false;   // this URB just left the queue
@@ -325,28 +438,25 @@ public:
     }
 
     // 1. Copy out what we need...
-    uint8_t d[8];
-    if (transfer->actual_num_bytes < (int)sizeof(d)) {
-      if (slot >= 0) g_inflight[slot] = (usb_host_transfer_submit((usb_transfer_t *)transfer) == ESP_OK);
-      return;
-    }
-    memcpy(d, transfer->data_buffer, sizeof(d));
+    uint8_t d[64];
+    const int n = transfer->actual_num_bytes < (int)sizeof(d) ? transfer->actual_num_bytes : (int)sizeof(d);
+    if (n > 0) memcpy(d, transfer->data_buffer, n);
 
     // 2. ...and put the URB straight back in the queue, so the host controller
     //    keeps polling the dongle every 1 ms frame while we parse and forward.
     if (slot >= 0) g_inflight[slot] = (usb_host_transfer_submit((usb_transfer_t *)transfer) == ESP_OK);
 
-    // 3. Now the actual work.
+    // 3. Now the actual work. Reports with another report ID (e.g. a receiver's
+    //    keyboard keys on the same endpoint) or too short for X/Y are skipped.
+    HidMouseSample m;
+    if (!extractMouse(g_layout, d, n, &m)) return;
+
     g_last_frame_ms = millis();
     g_dongle_present = true;
 
-    uint8_t  buttons = applyRemap(d[0]);   // intercept: rewrite buttons per remap table
-    int16_t  dx = (int16_t)(d[2] | (d[3] << 8));
-    int16_t  dy = (int16_t)(d[4] | (d[5] << 8));
-    int8_t   wheel  = (int8_t)d[6];
-    int8_t   hwheel = (int8_t)d[7];
-
-    sendMouseFrame(buttons, dx, dy, wheel, hwheel);
+    // Buttons 1-8 go over the link; the remap table covers buttons 1-5.
+    uint8_t buttons = applyRemap((uint8_t)m.buttons);   // intercept: rewrite buttons per remap table
+    sendMouseFrame(buttons, m.dx, m.dy, m.wheel, m.hwheel);
     g_frames = g_frames + 1;   // single writer (this task); volatile ++ is deprecated
   }
 
@@ -360,6 +470,13 @@ public:
     // new device. (Our extra URBs are kept allocated and reused on reconnect.)
     for (int k = 0; k < MOUSE_URB_DEPTH; k++) g_inflight[k] = false;
     g_urb[0] = nullptr;
+    // Forget the mouse; the next device is worked out from scratch.
+    g_mouse_ep = 0;
+    g_layout = HidMouseLayout();
+    g_ready_since = 0;
+    g_boot_fallback_tried = false;
+    g_boot_pending_ep = 0;
+    g_mouse_found = MOUSE_NONE;
   }
 };
 
@@ -430,7 +547,7 @@ void setup() {
   delay(1500);
   Serial.println();
   Serial.println("===== Phase 2: Mouse Forwarder (DevKitC-1 host) =====");
-  Serial.println("Waiting for dongle on native USB (GPIO19/20). Move the Superlight.");
+  Serial.println("Waiting for a mouse or receiver on native USB (GPIO19/20).");
 
   dongle.begin();
 
@@ -449,6 +566,27 @@ void loop() {
   while (Serial1.available()) rfeed((uint8_t)Serial1.read());
 
   updateLed();
+
+  // Report what the parser found, once per plug-in. Printed here, not in the
+  // client task, so logging never delays a report.
+  if (g_mouse_announce) {
+    g_mouse_announce = false;
+    const uint8_t found = g_mouse_found;
+    if (found == MOUSE_PARSED || found == MOUSE_BOOT) {
+      const HidMouseLayout L = g_layout;   // snapshot; only changes on (re)connect
+      char rid[8] = "none";
+      if (L.usesReportIds) snprintf(rid, sizeof rid, "%u", (unsigned)L.reportId);
+      Serial.printf("[esp32] mouse on EP 0x%02x (%s): %u buttons, X %u-bit @%u, Y %u-bit @%u, "
+                    "wheel %s, tilt %s, report ID %s\n",
+                    (unsigned)g_mouse_ep, found == MOUSE_BOOT ? "boot protocol" : "report descriptor",
+                    (unsigned)L.buttonCount, (unsigned)L.x.bits, (unsigned)L.x.bitOff,
+                    (unsigned)L.y.bits, (unsigned)L.y.bitOff,
+                    L.wheel.present() ? "yes" : "no", L.hwheel.present() ? "yes" : "no", rid);
+    } else if (found == MOUSE_NOT_FOUND) {
+      Serial.println("[esp32] no usable mouse on this device (no relative X/Y in any report "
+                     "descriptor, and no boot-protocol mouse interface)");
+    }
+  }
 
   // Throttled heartbeat. The per-second rate is the number to watch: while the
   // mouse is moving it should sit near 1000/s (the dongle's poll rate).
