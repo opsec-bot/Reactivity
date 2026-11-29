@@ -52,7 +52,7 @@ You don't need to solder, write code, or install any developer tools.
 | ☐ | **Female-to-female jumper wires**<br><sub>You need 3. Packs come with dozens.</sub> | $6 | [female to female jumper wires](https://www.amazon.com/s?k=female+to+female+dupont+jumper+wires) |
 | ☐ | **Micro-USB cable** for the Pico<br><sub>It has to be a *data* cable. Many cheap cables only charge.</sub> | $5 | [micro USB data cable](https://www.amazon.com/s?k=micro+usb+data+cable) |
 | ☐ | **USB cable for the ESP32** (usually USB-C)<br><sub>Check which plug your board has.</sub> | $5 | [USB C data cable](https://www.amazon.com/s?k=usb+c+data+cable) |
-| ☐ | **A Logitech Lightspeed wireless mouse** with its USB receiver<br><sub>Tested with the G Pro X Superlight. Other mice may not work yet.</sub> | (you have it) | |
+| ☐ | **A USB mouse, or a wireless mouse with its USB receiver**<br><sub>Any brand. Tested with the Logitech G Pro X Superlight. Polling tops out at 1 kHz, so 4K/8K mice run at 1 kHz.</sub> | (you have it) | |
 
 ### Step 2 · Connect the wires
 
@@ -72,7 +72,7 @@ are the first 3 pins on the left, right next to the USB plug**.
 | 6 | ESP32 **48** | Pico **GP0** (1st pin, the corner) | 🟦 |
 | 7 | ESP32 **GND** | Pico **GND** (3rd pin) | ⬛ |
 
-Then plug the **Logitech receiver** into the USB socket.
+Then plug the **mouse or its receiver** into the USB socket.
 
 > [!TIP]
 > Mixing up 19 and 20 (D− and D+) is the most common mistake. If nothing works later, swap
@@ -112,13 +112,22 @@ download the two firmware files: `Reactivity-Pico-….uf2` and `Reactivity-ESP32
 ### Step 4 · Use it
 
 1. Keep **both** boards plugged into the PC: the Pico is the mouse your PC sees, and the
-   ESP32 needs the power. Any phone charger works for the ESP32 too.
+   ESP32 needs the power. Any phone charger works for the ESP32 too. If your ESP32 has
+   only one USB port, see the box below first.
 2. Turn on the mouse and move it. The cursor should move.
 3. From the [latest release](https://github.com/opsec-bot/Reactivity/releases/latest),
    download **`Reactivity-Control-…-setup.exe`** and install it. If Windows says
    *"Windows protected your PC"*, click **More info → Run anyway**. The app isn't
    code-signed yet.
 4. Open the app, choose the Pico's port (it's marked automatically) and click **Connect**.
+
+> [!WARNING]
+> **ESP32 with only one USB port** (for example some Waveshare N32R16V boards): that port
+> is wired to pins 19 and 20, the same pins as the mouse socket. Flash through it, then
+> **unplug it** and power the ESP32 another way, or the PC (or a charger, which can short
+> D+ to D-) fights the mouse for those pins. The easiest way is one extra jumper wire from
+> **Pico VBUS** (pin 40, top right) to **ESP32 5V**. The Pico then powers both boards from
+> its own USB cable. Never plug the ESP32's USB port in while that wire is connected.
 
 | Tab | What it does |
 |---|---|
