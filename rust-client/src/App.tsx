@@ -425,7 +425,7 @@ export default function App() {
                             className="px-3 py-8 text-center text-muted-foreground"
                           >
                             {d.watching
-                              ? "Move the Superlight…"
+                              ? "Move the mouse…"
                               : "Press Watch to start."}
                           </td>
                         </tr>
